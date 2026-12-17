@@ -1,7 +1,26 @@
 {
   "proxy": "http://127.0.0.1:7890",
   "output": "output",
+  "tempfolder": "temp",
+  "format": "mp4",
+  "nfo_mode": "tvshow",
   "user": [
+    {
+      "platform": "Huya",
+      "id": "520819",
+      "interval": 37,
+      "disable_hours": "04:50-21:00",
+      "tempfolder": "/mnt/nfs/WD/record_temp/轩子巨2猪",
+      "output": "/mnt/nfs/WD/record/轩子巨2猪",
+      "name": "轩子巨2猪"
+    },
+    {
+      "platform": "Douyu",
+      "name": "贝拉小姐姐",
+      "interval": 37,
+      "output": "/mnt/nfs/WD/record/贝拉小姐姐",
+      "id": "3276456"
+    },
     {
       "platform": "Bilibili",
       "id": "15152878",

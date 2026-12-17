@@ -94,6 +94,34 @@ python3 live_recorder.py
 
 支持相对路径和绝对路径，例如`output/video`、`/tmp/output`、`D:/output`
 
+### 临时目录配置
+
+`tempfolder`字段为录制过程中临时文件的保存目录，非必填字段（请勿填写空字符串）
+
+配置后会先录制到该目录，待录制结束且`format`封装完成后，再移动到`output`配置的最终保存目录
+
+未配置时默认直接写入`output`目录，行为与旧版本一致
+
+路径分隔符请使用`/`，防止出现转义导致的不兼容问题
+
+支持相对路径和绝对路径，例如`temp`、`/tmp/live_temp`、`D:/live_temp`
+
+### 全局输出格式配置
+
+`format`字段为录制结束后的封装格式，非必填字段
+
+配置在根级时作为所有录制用户的默认输出格式；单个用户内配置`format`时优先级高于全局配置
+
+例如根级配置`"format": "mp4"`后，未单独配置`format`的斗鱼、抖音等录制也会在完成后封装为`mp4`
+
+### NFO元数据配置
+
+`nfo_mode`字段用于控制是否在视频文件旁生成同名`.nfo`文件，非必填字段
+
+可填`movie`或`tvshow`。`movie`会生成电影模式NFO；`tvshow`会生成剧集模式NFO，单个录制视频会写为一集的`episodedetails`元数据，便于Emby按NFO读取真实直播标题
+
+配置在根级时作为所有录制用户的默认NFO模式；单个用户内配置`nfo_mode`时优先级高于全局配置。删除该字段或填写空值时不生成NFO
+
 ### 直播录制配置
 
 按照示例修改`user`列表，注意逗号、引号和缩进
@@ -104,8 +132,10 @@ python3 live_recorder.py
 | id       | 直播用户id      | 直播平台的房间号或用户名                                                                                | 必填   | 参考config文件示例格式<br/>一般在直播网址即可找到 |
 | name     | 自定义主播名      | 任意字符                                                                                        | 非必填  | 用于录制文件区分<br/>未填写时默认使用id        |
 | interval | 检测间隔        | 任意整数或小数                                                                                     | 非必填  | 默认检测间隔为10秒                     |
-| format   | 输出格式        | 例如`ts`、`flv`、`mp4`、`mkv`等<br/>详见[FFmpeg官方文档](https://ffmpeg.org/ffmpeg-formats.html#Muxers) | 非必填  | 默认使用直播平台的直播流输出格式               |
+| format   | 输出格式        | 例如`ts`、`flv`、`mp4`、`mkv`等<br/>详见[FFmpeg官方文档](https://ffmpeg.org/ffmpeg-formats.html#Muxers) | 非必填  | 优先级高于根级`format`<br/>未配置时使用根级`format`，均未配置则使用直播流输出格式 |
+| nfo_mode | NFO元数据模式   | `movie`、`tvshow`                                                                              | 非必填  | 优先级高于根级`nfo_mode`<br/>未配置时不生成NFO |
 | output   | 输出目录        | 与[输出目录配置](#输出目录配置)相同                                                                        | 非必填  | 优先级高于[输出目录配置](#输出目录配置)         |
+| tempfolder | 临时目录      | 与[临时目录配置](#临时目录配置)相同                                                                        | 非必填  | 优先级高于[临时目录配置](#临时目录配置)         |
 | proxy    | 代理          | 与[代理配置](#代理配置)相同                                                                            | 非必填  | 优先级高于[代理配置](#代理配置)             |
 | headers  | HTTP 标头     | 参考[官方文档](https://developer.mozilla.org/zh-CN/docs/Web/HTTP/Headers)                         | 非必填  | 可用于部分需请求头验证的网站                 |
 | cookies  | HTTP Cookie | `key=value`<br/>多个cookie使用`;`分隔                                                             | 非必填  | 可用于录制需登录观看的直播                  |
@@ -157,3 +187,5 @@ Keep-Alive长连接防止频繁建立TCP通道导致性能下降，但TwitCastin
 ，音频编码为`AAC`），录制清晰度为最高画质，封装结束后自动删除原始录制文件，输出格式为空或未填写时不进行封装
 
 输出文件名命名格式为`[年.月.日 时.分.秒][平台][主播名]直播标题.格式`，日期时区为系统默认时区
+
+配置`nfo_mode`后会在最终输出目录生成与视频同名的`.nfo`文件。`tvshow`模式下，视频会作为某一集写入NFO，标题使用直播标题，节目名使用主播名

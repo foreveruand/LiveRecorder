@@ -2,11 +2,15 @@ import asyncio
 import json
 import os
 import re
+import shutil
+import subprocess
+import sys
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from http.cookies import SimpleCookie
 from pathlib import Path
-from typing import Dict, Tuple, Union
+from typing import Any, Dict, Optional, Union
 from urllib.parse import parse_qs
 from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -25,15 +29,15 @@ from streamlink_cli.main import open_stream
 from streamlink_cli.output import FileOutput
 from streamlink_cli.streamrunner import StreamRunner
 
-recording: Dict[str, Tuple[StreamIO, FileOutput]] = {}
+recording: Dict[str, Any] = {}
 
 
 class LiveRecoder:
     def __init__(self, config: dict, user: dict):
         self.id = user["id"]
-        platform = user["platform"]
-        name = user.get("name", self.id)
-        self.flag = f"[{platform}][{name}]"
+        self.platform = user["platform"]
+        self.name = user.get("name", self.id)
+        self.flag = f"[{self.platform}][{self.name}]"
 
         self.interval = user.get("interval", 10)
         self.crypto_js_url = user.get("crypto_js_url", "")
@@ -44,9 +48,13 @@ class LiveRecoder:
             },
         )
         self.cookies = user.get("cookies")
-        self.format = user.get("format")
+        self.format = user.get("format", config.get("format"))
+        self.nfo_mode = user.get("nfo_mode", config.get("nfo_mode"))
         self.proxy = user.get("proxy", config.get("proxy"))
         self.output = user.get("output", config.get("output", "output"))
+        self.tempfolder = user.get("tempfolder", config.get("tempfolder")) or None
+        self.output_dir = Path(self.output)
+        self.temp_dir = Path(self.tempfolder) if self.tempfolder else self.output_dir
         self.blackwords = user.get("blackwords", "")
         self.disable_hours = user.get("disable_hours", "")
         self.whitewords = user.get("whitewords", "")
@@ -187,8 +195,9 @@ class LiveRecoder:
             cookies.load(self.cookies)
             self.cookies = {k: v.value for k, v in cookies.items()}
 
-    def get_filename(self, title, format):
-        live_time = time.strftime("%Y.%m.%d %H.%M.%S")
+    def get_filename(self, title, format, recorded_at: Optional[datetime] = None):
+        recorded_at = recorded_at or datetime.now()
+        live_time = recorded_at.strftime("%Y.%m.%d %H.%M.%S")
         # 文件名特殊字符转换为全角字符
         char_dict = {
             '"': "＂",
@@ -225,31 +234,163 @@ class LiveRecoder:
             session.set_option("http-cookies", self.cookies)
         return session
 
+    def get_record_path(self, filename: str) -> Path:
+        return self.temp_dir / filename
+
+    def get_output_path(self, filename: str) -> Path:
+        return self.output_dir / filename
+
+    def finalize_recording(self, recorded_path: Path) -> Path:
+        output_path = self.get_output_path(recorded_path.name)
+        if recorded_path.resolve() == output_path.resolve():
+            return output_path
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(recorded_path), str(output_path))
+        logger.info(f"{self.flag}录制文件已移动到输出目录：{output_path}")
+        return output_path
+
+    def write_nfo(self, video_path: Path, title: str, recorded_at: datetime) -> None:
+        if not self.nfo_mode:
+            return
+
+        mode = str(self.nfo_mode).strip().lower()
+        if mode == "movie":
+            root = ET.Element("movie")
+            ET.SubElement(root, "title").text = title
+            ET.SubElement(root, "originaltitle").text = f"{self.name} - {title}"
+            ET.SubElement(root, "year").text = recorded_at.strftime("%Y")
+            ET.SubElement(root, "premiered").text = recorded_at.strftime("%Y-%m-%d")
+            ET.SubElement(root, "studio").text = self.platform
+            ET.SubElement(root, "plot").text = (
+                f"平台：{self.platform}\n"
+                f"主播：{self.name}\n"
+                f"录制时间：{recorded_at.strftime('%Y-%m-%d %H:%M:%S')}"
+            )
+        elif mode == "tvshow":
+            root = ET.Element("episodedetails")
+            ET.SubElement(root, "title").text = title
+            ET.SubElement(root, "showtitle").text = self.name
+            ET.SubElement(root, "season").text = recorded_at.strftime("%Y%m%d")
+            ET.SubElement(root, "episode").text = recorded_at.strftime("%H%M%S")
+            ET.SubElement(root, "aired").text = recorded_at.strftime("%Y-%m-%d")
+            ET.SubElement(root, "premiered").text = recorded_at.strftime("%Y-%m-%d")
+            ET.SubElement(root, "year").text = recorded_at.strftime("%Y")
+            ET.SubElement(root, "studio").text = self.platform
+            ET.SubElement(root, "plot").text = (
+                f"平台：{self.platform}\n"
+                f"主播：{self.name}\n"
+                f"录制时间：{recorded_at.strftime('%Y-%m-%d %H:%M:%S')}"
+            )
+        else:
+            logger.warning(
+                f'{self.flag}未知nfo_mode配置："{self.nfo_mode}"，跳过NFO生成'
+            )
+            return
+
+        nfo_path = video_path.with_suffix(".nfo")
+        ET.ElementTree(root).write(nfo_path, encoding="utf-8", xml_declaration=True)
+        logger.info(f"{self.flag}NFO文件已生成：{nfo_path}")
+
     def run_record(self, stream: Union[StreamIO, HTTPStream], url, title, format):
         # 获取输出文件名
-        filename = self.get_filename(title, format)
+        recorded_at = datetime.now()
+        filename = self.get_filename(title, format, recorded_at)
         if stream:
             logger.info(f"{self.flag}开始录制：{filename}")
-            # 调用streamlink录制直播
-            result = self.stream_writer(stream, url, filename)
-            # 录制成功、format配置存在且不等于直播平台默认格式时运行ffmpeg封装
-            if result and self.format and self.format != format:
-                self.run_ffmpeg(filename, format)
-            recording.pop(url, None)
-            logger.info(f"{self.flag}停止录制：{filename}")
+            try:
+                # 调用streamlink录制直播
+                recorded_path = self.stream_writer(stream, url, filename)
+                # 录制成功、format配置存在且不等于直播平台默认格式时运行ffmpeg封装
+                if recorded_path and self.format and self.format != format:
+                    recorded_path = self.run_ffmpeg(recorded_path)
+                if recorded_path:
+                    output_path = self.finalize_recording(recorded_path)
+                    self.write_nfo(output_path, title, recorded_at)
+            finally:
+                recording.pop(url, None)
+                logger.info(f"{self.flag}停止录制：{filename}")
         else:
             logger.error(f"{self.flag}无可用直播源：{filename}")
 
-    def stream_writer(self, stream, url, filename):
+    def run_record_with_streamlink_cli(self, url, title, format):
+        recorded_at = datetime.now()
+        filename = self.get_filename(title, format, recorded_at)
+        record_path = self.get_record_path(filename)
+        streamlink_executable = shutil.which("streamlink")
+        if not streamlink_executable:
+            venv_streamlink = Path(sys.executable).with_name("streamlink")
+            if venv_streamlink.exists():
+                streamlink_executable = str(venv_streamlink)
+        cmd = [
+            streamlink_executable or "streamlink",
+            url,
+            "best",
+            "--force",
+            "-o",
+            str(record_path),
+        ]
+        if not self.ssl:
+            cmd.append("--http-no-ssl-verify")
+        if proxy := self.proxy:
+            if "socks" in proxy:
+                proxy = proxy.replace("://", "h://")
+            cmd.extend(["--http-proxy", proxy])
+        if self.headers:
+            for key, value in self.headers.items():
+                cmd.extend(["--http-header", f"{key}={value}"])
+        if self.cookies:
+            for key, value in self.cookies.items():
+                cmd.extend(["--http-cookie", f"{key}={value}"])
+
+        logger.info(f"{self.flag}开始调用streamlink录制：{filename}")
+        logger.info(f"{self.flag}streamlink输出文件：{record_path}")
+        try:
+            record_path.parent.mkdir(parents=True, exist_ok=True)
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            recording[url] = process
+            logger.info(f"{self.flag}正在录制：{filename}")
+            if process.stdout:
+                for line in process.stdout:
+                    line = line.strip()
+                    if line:
+                        logger.info(f"{self.flag}streamlink: {line}")
+            returncode = process.wait()
+            if returncode == 0:
+                if self.format and self.format != format:
+                    record_path = self.run_ffmpeg(record_path)
+                output_path = self.finalize_recording(record_path)
+                self.write_nfo(output_path, title, recorded_at)
+            else:
+                logger.warning(
+                    f"{self.flag}streamlink录制结束，退出码：{returncode}：{filename}"
+                )
+        except FileNotFoundError:
+            logger.error(f"{self.flag}未找到streamlink命令，无法录制：{filename}")
+        except Exception as error:
+            logger.exception(f"{self.flag}streamlink录制错误：{filename}\n{error}")
+        finally:
+            recording.pop(url, None)
+            logger.info(f"{self.flag}停止录制：{filename}")
+
+    def stream_writer(self, stream, url, filename) -> Optional[Path]:
         logger.info(f"{self.flag}获取到直播流链接：{filename}\n{stream.url}")
-        output = FileOutput(Path(f"{self.output}/{filename}"))
+        record_path = self.get_record_path(filename)
+        output = FileOutput(record_path)
+        recorded_path = None
         try:
             stream_fd, prebuffer = open_stream(stream)
+            record_path.parent.mkdir(parents=True, exist_ok=True)
             output.open()
             recording[url] = (stream_fd, output)
             logger.info(f"{self.flag}正在录制：{filename}")
             StreamRunner(stream_fd, output, show_progress=True).run(prebuffer)
-            return True
+            recorded_path = record_path
         except Exception as error:
             if "timeout" in str(error):
                 logger.warning(
@@ -276,16 +417,25 @@ class LiveRecoder:
         finally:
             output.close()
 
-    def run_ffmpeg(self, filename, format):
+        if recorded_path:
+            return recorded_path
+        if record_path.exists() and record_path.stat().st_size > 0:
+            logger.info(f"{self.flag}录制异常结束，保留已写入文件继续后处理：{filename}")
+            return record_path
+        return None
+
+    def run_ffmpeg(self, recorded_path: Path) -> Path:
+        filename = recorded_path.name
         logger.info(f"{self.flag}开始ffmpeg封装：{filename}")
-        new_filename = filename.replace(f".{format}", f".{self.format}")
-        ffmpeg.input(f"{self.output}/{filename}").output(
-            f"{self.output}/{new_filename}",
+        new_recorded_path = recorded_path.with_suffix(f".{self.format}")
+        ffmpeg.input(str(recorded_path)).output(
+            str(new_recorded_path),
             codec="copy",
             map_metadata="-1",
             movflags="faststart",
         ).global_args("-hide_banner").run()
-        os.remove(f"{self.output}/{filename}")
+        os.remove(recorded_path)
+        return new_recorded_path
 
 
 class Bilibili(LiveRecoder):
@@ -390,10 +540,9 @@ class Huya(LiveRecoder):
             response = (await self.request(method="GET", url=url)).text
             if '"isOn":true' in response:
                 title = re.search('"introduction":"(.*?)"', response).group(1)
-                stream = (
-                    self.get_streamlink().streams(url).get("best")
-                )  # HTTPStream[flv]
-                await asyncio.to_thread(self.run_record, stream, url, title, "flv")
+                await asyncio.to_thread(
+                    self.run_record_with_streamlink_cli, url, title, "flv"
+                )
 
 
 class Douyin(LiveRecoder):
@@ -710,7 +859,11 @@ async def run():
         await asyncio.wait(tasks)
     except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
         logger.warning("用户中断录制，正在关闭直播流")
-        for stream_fd, output in recording.copy().values():
+        for record in recording.copy().values():
+            if isinstance(record, subprocess.Popen):
+                record.terminate()
+                continue
+            stream_fd, output = record
             stream_fd.close()
             output.close()
 

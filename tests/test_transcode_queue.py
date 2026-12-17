@@ -1,5 +1,6 @@
 import asyncio
 import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -22,7 +23,7 @@ FFPROBE_H264_JSON = (
 )
 
 
-def fake_ffmpeg_success(cmd, log_path):
+def fake_ffmpeg_success(cmd, log_path, append=False):
     Path(cmd[-1]).write_bytes(b"mkvdata")
     return 0
 
@@ -49,18 +50,22 @@ class TranscodeQueueTests(unittest.TestCase):
 
     def tearDown(self):
         asyncio.run(self.recorder.client.aclose())
+        TranscodeQueue.shutdown_all()
         TranscodeQueue._registry.clear()
         shutil.rmtree(self.tmpdir, ignore_errors=True)
         logger.enable("live_recorder")
 
     @contextmanager
-    def success_mocks(self):
+    def success_mocks(self, hw_decode=True):
         with (
             mock.patch.object(
                 TranscodeQueue, "run_ffmpeg", side_effect=fake_ffmpeg_success
             ),
             mock.patch.object(TranscodeQueue, "probe_source_kbps", return_value=6000),
             mock.patch.object(TranscodeQueue, "probe_audio_kbps", return_value=321),
+            mock.patch.object(
+                TranscodeQueue, "is_qsv_decode_available", return_value=hw_decode
+            ),
             mock.patch(
                 "live_recorder.subprocess.run",
                 return_value=mock.Mock(returncode=0, stdout=FFPROBE_HEVC_JSON),
@@ -83,9 +88,14 @@ class TranscodeQueueTests(unittest.TestCase):
         )
 
     def load_job(self):
-        job_dirs = [d for d in self.queue.root.iterdir() if (d / "job.json").exists()]
+        job_dirs = self.queue_job_dirs()
         self.assertEqual(1, len(job_dirs))
         return TranscodeJob.load(job_dirs[0])
+
+    def queue_job_dirs(self):
+        if not self.queue.root.exists():
+            return []
+        return [d for d in self.queue.root.iterdir() if d.is_dir()]
 
     def test_get_returns_none_when_disabled(self):
         config = {k: v for k, v in self.config.items() if k != "transcode_enabled"}
@@ -114,7 +124,7 @@ class TranscodeQueueTests(unittest.TestCase):
             "-qsv_device",
             "/dev/dri/renderD129",
             "-c:v",
-            "h264",
+            "h264_qsv",
             "-c:v",
             "hevc_qsv",
             "-low_power",
@@ -129,9 +139,57 @@ class TranscodeQueueTests(unittest.TestCase):
             "matroska",
         ):
             self.assertIn(flag, cmd)
-        # 跨分辨率录制回归：QSV 硬解输出的显存帧无法在分辨率变化时重建滤镜链
+        # 显存帧模式（-hwaccel qsv）中途变分辨率会无法重建滤镜链，刻意不用
         self.assertNotIn("-hwaccel", cmd)
+        self.assertNotIn("qsvvpp", " ".join(cmd))
+
+    def test_build_ffmpeg_cmd_soft_decode_fallback(self):
+        cmd = self.queue.build_ffmpeg_cmd(
+            Path("source.mp4"), Path("output.mkv.part"), 1300, 321, hw_decode=False
+        )
+        self.assertIn("h264", cmd)
         self.assertNotIn("h264_qsv", cmd)
+        self.assertNotIn("-hwaccel", cmd)
+
+    def test_build_standalone_hevc_cmd_supports_hevc_input_and_resets_timeline(
+        self,
+    ):
+        cmd = self.queue.build_standalone_hevc_cmd(
+            Path("part-0001.flv"),
+            Path("standalone.mkv"),
+            3000,
+            192,
+            video_codec="hevc",
+            has_audio=True,
+            hw_decode=True,
+            encoder="hevc_qsv",
+        )
+        # 输入可能是 HEVC，不能沿用只解 H.264 的硬解路径
+        self.assertIn("hevc_qsv", cmd)
+        self.assertLess(cmd.index("hevc_qsv"), cmd.index("-i"))
+        self.assertIn("setpts=PTS-STARTPTS", cmd[cmd.index("-vf") + 1])
+        self.assertIn("asetpts=PTS-STARTPTS", cmd[cmd.index("-af") + 1])
+        self.assertIn("aac", cmd)
+        self.assertIn("3000k", cmd)
+        self.assertEqual(cmd[cmd.index("-f") + 1], "matroska")
+        self.assertEqual(cmd[-1], "standalone.mkv")
+
+    def test_build_standalone_hevc_cmd_software_encoder_without_audio(self):
+        cmd = self.queue.build_standalone_hevc_cmd(
+            Path("part-0002.flv"),
+            Path("standalone.mkv"),
+            3000,
+            192,
+            video_codec="h264",
+            has_audio=False,
+            hw_decode=False,
+            encoder="libx265",
+        )
+        self.assertIn("libx265", cmd)
+        self.assertNotIn("h264_qsv", cmd)
+        self.assertNotIn("-low_power", cmd)
+        self.assertIn("-an", cmd)
+        self.assertNotIn("-af", cmd)
 
     def test_probe_audio_kbps_reads_source_audio_bitrate(self):
         with mock.patch(
@@ -153,6 +211,37 @@ class TranscodeQueueTests(unittest.TestCase):
             self.assertEqual(
                 TranscodeQueue.DEFAULT_AUDIO_KBPS,
                 self.queue.probe_audio_kbps(Path("source.mp4")),
+            )
+
+    def test_probe_source_kbps_ignores_implausible_bitrate(self):
+        source = self.make_source()
+        with source.open("wb") as f:
+            f.truncate(5_000_000)
+        # 容器时长被拼接点撑大时 ffprobe 算出的码率会低到荒谬值（如 1750bps）
+        with mock.patch(
+            "live_recorder.subprocess.run",
+            return_value=mock.Mock(
+                returncode=0,
+                stdout=(
+                    '{"streams": [{"codec_type": "video", "bit_rate": "1750",'
+                    ' "nb_frames": "600", "r_frame_rate": "60/1"}],'
+                    ' "format": {"bit_rate": "1750"}}'
+                ),
+            ),
+        ):
+            self.assertEqual(4000, self.queue.probe_source_kbps(source))
+
+    def test_probe_source_kbps_falls_back_to_default_without_frames(self):
+        with mock.patch(
+            "live_recorder.subprocess.run",
+            return_value=mock.Mock(
+                returncode=0,
+                stdout='{"streams": [{"codec_type": "video", "bit_rate": "1750"}]}',
+            ),
+        ):
+            self.assertEqual(
+                TranscodeQueue.DEFAULT_TARGET_KBPS,
+                self.queue.probe_source_kbps(Path("missing.mp4")),
             )
 
     def test_enqueue_moves_source_into_job_dir_with_metadata(self):
@@ -182,35 +271,30 @@ class TranscodeQueueTests(unittest.TestCase):
         with self.success_mocks():
             self.enqueue_source(user_recorder, name="user.mp4")
             self.queue.job_queue.join()
-        self.assertTrue(
-            any(
-                (d / "source.mp4").exists()
-                for d in self.queue.root.iterdir()
-                if d.is_dir()
-            )
-        )
         self.assertFalse((self.tmpdir / "user_temp" / ".transcode_queue").exists())
+        self.assertTrue((self.tmpdir / "output" / "user.mkv").exists())
+        self.assertEqual([], self.queue_job_dirs())
 
     def test_worker_completes_job_and_publishes_mkv(self):
         with self.success_mocks():
             self.enqueue_source()
             self.queue.job_queue.join()
-        job = self.load_job()
-        final_path = Path(job.output_path)
-        self.assertEqual("completed", job.status)
-        self.assertEqual("", job.error)
+        final_path = self.tmpdir / "output" / "live.mkv"
         self.assertTrue(final_path.exists())
         self.assertEqual("live.mkv", final_path.name)
-        self.assertFalse(job.part_path.exists())
-        self.assertTrue(job.source_path.exists())
         self.assertTrue(final_path.with_suffix(".nfo").exists())
-        self.assertEqual([], list(final_path.parent.glob("*.mp4")))
+        # delete_source=False：源文件移到输出目录保留备份，任务目录整体清理
+        self.assertTrue((self.tmpdir / "output" / "live.mp4").exists())
+        self.assertEqual([], self.queue_job_dirs())
 
     def test_failed_job_when_ffmpeg_fails(self):
         with (
             mock.patch.object(TranscodeQueue, "run_ffmpeg", return_value=1),
             mock.patch.object(TranscodeQueue, "probe_source_kbps", return_value=6000),
             mock.patch.object(TranscodeQueue, "probe_audio_kbps", return_value=321),
+            mock.patch.object(
+                TranscodeQueue, "is_qsv_decode_available", return_value=True
+            ),
         ):
             self.enqueue_source()
             self.queue.job_queue.join()
@@ -227,6 +311,10 @@ class TranscodeQueueTests(unittest.TestCase):
                 TranscodeQueue, "run_ffmpeg", side_effect=fake_ffmpeg_success
             ),
             mock.patch.object(TranscodeQueue, "probe_source_kbps", return_value=6000),
+            mock.patch.object(TranscodeQueue, "probe_audio_kbps", return_value=321),
+            mock.patch.object(
+                TranscodeQueue, "is_qsv_decode_available", return_value=False
+            ),
             mock.patch(
                 "live_recorder.subprocess.run",
                 return_value=mock.Mock(returncode=0, stdout=FFPROBE_H264_JSON),
@@ -241,15 +329,25 @@ class TranscodeQueueTests(unittest.TestCase):
         self.assertFalse(job.part_path.exists())
         self.assertFalse(Path(job.output_path).exists())
 
-    def test_delete_source_true_removes_source_after_success(self):
+    def test_delete_source_requires_decodable_output(self):
+        assert self.queue is not None
         self.queue.config["transcode_delete_source"] = True
-        with self.success_mocks():
+        with self.success_mocks(), mock.patch.object(self.queue, "validate_concat_output", return_value=None):
             self.enqueue_source()
             self.queue.job_queue.join()
-        job = self.load_job()
-        self.assertEqual("completed", job.status)
-        self.assertFalse(job.source_path.exists())
-        self.assertTrue(Path(job.output_path).exists())
+        jobs = self.queue_job_dirs()
+        self.assertEqual(len(jobs), 1)
+        self.assertTrue((jobs[0] / "source.mp4").exists())
+
+    def test_delete_source_true_removes_source_after_success(self):
+        self.queue.config["transcode_delete_source"] = True
+        with self.success_mocks(), mock.patch.object(self.queue, "validate_concat_output", return_value=True):
+            self.enqueue_source()
+            self.queue.job_queue.join()
+        final_path = self.tmpdir / "output" / "live.mkv"
+        self.assertTrue(final_path.exists())
+        self.assertEqual([], list(final_path.parent.glob("*.mp4")))
+        self.assertEqual([], self.queue_job_dirs())
 
     def test_recover_resets_running_to_pending_and_continues(self):
         job_dir = self.queue.root / "20260614-223955-deadbeef"
@@ -277,7 +375,7 @@ class TranscodeQueueTests(unittest.TestCase):
 
         with self.success_mocks():
             self.queue.process_with_lock(job_dir)
-        self.assertEqual("completed", TranscodeJob.load(job_dir).status)
+        self.assertFalse(job_dir.exists())
         self.assertTrue(Path(job.output_path).exists())
 
     def test_recover_ignores_completed_and_failed_jobs(self):
@@ -326,13 +424,16 @@ class TranscodeQueueTests(unittest.TestCase):
         ).save()
         (job_dir / "source.mp4").write_bytes(b"source")
 
-        def slow_cmd(source_path, part_path, target_kbps, audio_kbps):
+        def slow_cmd(source_path, part_path, target_kbps, audio_kbps, hw_decode=True):
             return ["sleep", "30"]
 
         with (
             mock.patch.object(TranscodeQueue, "build_ffmpeg_cmd", side_effect=slow_cmd),
             mock.patch.object(TranscodeQueue, "probe_source_kbps", return_value=6000),
             mock.patch.object(TranscodeQueue, "probe_audio_kbps", return_value=321),
+            mock.patch.object(
+                TranscodeQueue, "is_qsv_decode_available", return_value=True
+            ),
         ):
             self.queue.enqueue_path(job_dir)
             deadline = time.time() + 5
@@ -358,9 +459,165 @@ class TranscodeQueueTests(unittest.TestCase):
         ):
             self.enqueue_source()
             self.queue.job_queue.join()
-        job = self.load_job()
-        self.assertEqual("completed", job.status)
-        self.assertTrue(job.source_path.exists())
+        final_path = self.tmpdir / "output" / "live.mkv"
+        self.assertTrue(final_path.exists())
+        self.assertTrue((self.tmpdir / "output" / "live.mp4").exists())
+        self.assertEqual([], self.queue_job_dirs())
+
+    def test_probe_qsv_decode_success(self):
+        with mock.patch(
+            "live_recorder.subprocess.run",
+            return_value=mock.Mock(returncode=0),
+        ):
+            self.assertTrue(self.queue.is_qsv_decode_available())
+            # 第二次走缓存，不应再调用 ffmpeg
+            with mock.patch(
+                "live_recorder.subprocess.run",
+                side_effect=AssertionError("should be cached"),
+            ):
+                self.assertTrue(self.queue.is_qsv_decode_available())
+
+    def test_probe_qsv_decode_failure_falls_back(self):
+        with mock.patch(
+            "live_recorder.subprocess.run",
+            side_effect=subprocess.CalledProcessError(1, "ffmpeg"),
+        ):
+            queue = TranscodeQueue.get(
+                {**self.config, "tempfolder": str(self.tmpdir / "temp2")}
+            )
+            self.assertFalse(queue.is_qsv_decode_available())
+
+    def test_process_job_prefers_hw_decode_and_falls_back_to_soft(self):
+        calls = []
+
+        def failing_hw_then_success(cmd, log_path, append=False):
+            calls.append((list(cmd), append))
+            if len(calls) == 1:
+                self.assertIn("h264_qsv", cmd)
+                return 1
+            self.assertIn("h264", cmd)
+            self.assertNotIn("h264_qsv", cmd)
+            self.assertTrue(append)
+            Path(cmd[-1]).write_bytes(b"mkvdata")
+            return 0
+
+        with (
+            mock.patch.object(
+                TranscodeQueue, "run_ffmpeg", side_effect=failing_hw_then_success
+            ),
+            mock.patch.object(TranscodeQueue, "probe_source_kbps", return_value=6000),
+            mock.patch.object(TranscodeQueue, "probe_audio_kbps", return_value=321),
+            mock.patch.object(
+                TranscodeQueue, "is_qsv_decode_available", return_value=True
+            ),
+            mock.patch(
+                "live_recorder.subprocess.run",
+                return_value=mock.Mock(returncode=0, stdout=FFPROBE_HEVC_JSON),
+            ),
+        ):
+            self.enqueue_source()
+            self.queue.job_queue.join()
+        self.assertEqual(2, len(calls))
+        self.assertTrue((self.tmpdir / "output" / "live.mkv").exists())
+        self.assertEqual([], self.queue_job_dirs())
+
+    def test_process_job_uses_soft_decode_when_probe_fails(self):
+        seen = []
+
+        def record_cmd(cmd, log_path, append=False):
+            seen.append(list(cmd))
+            Path(cmd[-1]).write_bytes(b"mkvdata")
+            return 0
+
+        with (
+            mock.patch.object(TranscodeQueue, "run_ffmpeg", side_effect=record_cmd),
+            mock.patch.object(TranscodeQueue, "probe_source_kbps", return_value=6000),
+            mock.patch.object(TranscodeQueue, "probe_audio_kbps", return_value=321),
+            mock.patch.object(
+                TranscodeQueue, "is_qsv_decode_available", return_value=False
+            ),
+            mock.patch(
+                "live_recorder.subprocess.run",
+                return_value=mock.Mock(returncode=0, stdout=FFPROBE_HEVC_JSON),
+            ),
+        ):
+            self.enqueue_source()
+            self.queue.job_queue.join()
+        self.assertEqual(1, len(seen))
+        self.assertIn("h264", seen[0])
+        self.assertNotIn("h264_qsv", seen[0])
+
+    def test_transcode_job_parts_fields_roundtrip(self):
+        job_dir = self.tmpdir / "job_parts"
+        job_dir.mkdir(parents=True)
+        job = TranscodeJob(
+            job_dir=job_dir,
+            job_type="parts",
+            parts_paths=["/tmp/p1.flv", "/tmp/p2.flv"],
+            parts_dir="/tmp/parts",
+            trans_dir="/tmp/trans",
+            title="live",
+            source_name="live.flv",
+        )
+        job.save()
+        loaded = TranscodeJob.load(job_dir)
+        self.assertEqual("parts", loaded.job_type)
+        self.assertEqual(["/tmp/p1.flv", "/tmp/p2.flv"], loaded.parts_paths)
+        self.assertEqual("/tmp/parts", loaded.parts_dir)
+        self.assertEqual("/tmp/trans", loaded.trans_dir)
+
+    def test_recover_parts_job_resets_running_and_cleans_tmp_files(self):
+        job_dir = self.queue.root / "20261029-000000-deadbeef"
+        job_dir.mkdir(parents=True, exist_ok=True)
+        trans_dir = self.tmpdir / "temp" / "orphan.trans"
+        trans_dir.mkdir(parents=True, exist_ok=True)
+        tmp_file = trans_dir / "part-0001.mkv.tmp"
+        tmp_file.write_bytes(b"temp-data")
+        merged_file = trans_dir / "merged.12345678.mkv"
+        merged_file.write_bytes(b"merged-temp")
+        valid_mkv = trans_dir / "part-0001.mkv"
+        valid_mkv.write_bytes(b"valid-data")
+
+        job = TranscodeJob(
+            job_dir=job_dir,
+            job_type="parts",
+            status="running",
+            source_name="live.flv",
+            parts_paths=["/tmp/p1.flv"],
+            parts_dir=str(self.tmpdir / "temp" / "orphan.parts"),
+            trans_dir=str(trans_dir),
+        )
+        job.save()
+
+        # 启动 recover 前不要让后台 worker 处理任务
+        with mock.patch.object(self.queue, "start_worker"):
+            self.queue.recover()
+
+        reloaded = TranscodeJob.load(job_dir)
+        self.assertEqual("pending", reloaded.status)
+        # .tmp 与中间拼接临时文件被清理
+        self.assertFalse(tmp_file.exists())
+        self.assertFalse(merged_file.exists())
+        # 已完成的 valid_mkv 保留
+        self.assertTrue(valid_mkv.exists())
+        self.assertEqual(1, self.queue.job_queue.qsize())
+
+    def test_process_job_dispatches_parts_job(self):
+        job_dir = self.queue.root / "20261029-000000-cafebabe"
+        job_dir.mkdir(parents=True, exist_ok=True)
+        job = TranscodeJob(
+            job_dir=job_dir,
+            job_type="parts",
+            status="pending",
+            source_name="live.flv",
+        )
+        job.save()
+
+        with mock.patch.object(self.queue, "process_parts_job") as mock_parts_job:
+            self.queue.process_job(job_dir)
+            mock_parts_job.assert_called_once()
+            called_job = mock_parts_job.call_args[0][0]
+            self.assertEqual("parts", called_job.job_type)
 
 
 if __name__ == "__main__":

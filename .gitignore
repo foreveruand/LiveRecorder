@@ -3,3 +3,4 @@ config.json
 *.bak
 logs
 __pycache__/
+.asmr_processed.json

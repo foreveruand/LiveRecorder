@@ -1,12 +1,14 @@
 import asyncio
 import fcntl
 import json
+import math
 import os
 import queue
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -113,6 +115,12 @@ def write_video_nfo(
 @dataclass
 class TranscodeJob:
     job_dir: Path
+    job_type: str = "single"
+    parts_paths: List[str] = field(default_factory=list)
+    encode_parts: bool = False
+    split_only: bool = False
+    parts_dir: str = ""
+    trans_dir: str = ""
     status: str = "pending"
     source_name: str = ""
     title: str = ""
@@ -149,6 +157,8 @@ class TranscodeJob:
         return cls(job_dir=job_dir, **{k: v for k, v in data.items() if k in known})
 
     def save(self) -> None:
+        if not self.job_dir.exists():
+            return
         data = {
             f.name: getattr(self, f.name)
             for f in dataclass_fields(self)
@@ -161,10 +171,401 @@ class TranscodeJob:
         os.replace(tmp_path, self.meta_path)
 
 
-class TranscodeQueue:
+class RecordingMedia:
+    ffmpeg: str
+    ffprobe: str
+    flag = "[TranscodeQueue]"
+    CONCAT_SAMPLE_RATIOS = (0.9, 0.5, 0.1)
+    CONCAT_SAMPLE_SECONDS = 2
+    CONCAT_SAMPLE_MIN_FRAMES = 10
+
+    def probe_part_meta(self, part: Path) -> Dict[str, Any]:
+        params = self.probe_stream_params(part)
+        if not params:
+            return {}
+        params["duration"] = self.probe_part_duration(part) or params.get(
+            "container_duration", 0
+        )
+        return params
+
+    def probe_stream_params(self, part: Path) -> Dict[str, Any]:
+        try:
+            result = subprocess.run(
+                [
+                    self.ffprobe,
+                    "-v",
+                    "quiet",
+                    "-print_format",
+                    "json",
+                    "-show_format",
+                    "-show_streams",
+                    str(part),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=True,
+            )
+            data = json.loads(result.stdout)
+            video = next(
+                (
+                    stream
+                    for stream in data.get("streams", [])
+                    if stream.get("codec_type") == "video"
+                ),
+                {},
+            )
+            audio = next(
+                (
+                    stream
+                    for stream in data.get("streams", [])
+                    if stream.get("codec_type") == "audio"
+                ),
+                {},
+            )
+            return {
+                "container_duration": float(
+                    data.get("format", {}).get("duration") or 0
+                ),
+                "video": (
+                    video.get("codec_name"),
+                    video.get("width"),
+                    video.get("height"),
+                    video.get("avg_frame_rate") or video.get("r_frame_rate"),
+                    video.get("pix_fmt"),
+                ),
+                "audio": (
+                    audio.get("codec_name"),
+                    audio.get("sample_rate"),
+                    audio.get("channels"),
+                ),
+                "video_bit_rate": self.safe_int(video.get("bit_rate")),
+                "audio_bit_rate": self.safe_int(audio.get("bit_rate")),
+                "has_video": bool(video),
+                "has_audio": bool(audio),
+            }
+        except Exception as error:
+            logger.warning(f"[TranscodeQueue] ffprobe 探测分段参数失败：{part}\n{error}")
+            return {}
+
+    def probe_part_duration(self, part: Path) -> float:
+        try:
+            result = subprocess.run(
+                [
+                    self.ffprobe,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "packet=pts_time",
+                    "-of",
+                    "csv=p=0",
+                    str(part),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            first, last = math.inf, -math.inf
+            for line in result.stdout.splitlines():
+                try:
+                    pts = float(line.partition(",")[0])
+                except ValueError:
+                    continue
+                first, last = min(first, pts), max(last, pts)
+            if last > first:
+                return last - first
+        except Exception as error:
+            logger.warning(f"[TranscodeQueue] 真实时长扫包失败：{part}\n{error}")
+        return 0.0
+
+    @staticmethod
+    def safe_int(value: Any) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
+
+    def validate_concat_output(self, merged_path: Path, sources=()) -> Optional[bool]:
+        """None 表示无法验证；只有明确通过才允许清理源文件。"""
+        try:
+            meta = self.probe_concat_meta(merged_path)
+            duration = meta["duration"]
+            if not math.isfinite(duration) or duration <= 0:
+                return None
+            if not (meta["video"] or meta["audio"]):
+                return False
+            starts = {max(0, int(duration * r) - 1) for r in self.CONCAT_SAMPLE_RATIOS}
+            expected = 0.0
+            for source in sources:
+                length = source.get("duration", 0)
+                if not math.isfinite(length) or length <= 0:
+                    return None
+                if expected:
+                    starts.add(int(expected))
+                expected += length
+            if sources and abs(duration - expected) > max(0.5, 0.15 * len(sources)):
+                return False
+            for stream, key in (("v", "video"), ("a", "audio")):
+                if not meta[key]:
+                    if any(s.get("has_" + key) for s in sources):
+                        return False
+                    continue
+                for start in sorted(starts):
+                    minimum = 1 if duration - start < 1 else self.CONCAT_SAMPLE_MIN_FRAMES
+                    if self.count_decoded_frames(merged_path, stream, start) < minimum:
+                        return False
+            return True
+        except Exception as error:
+            logger.warning(f"无法验证输出，保留原片：{merged_path} {error}")
+            return None
+
+    def probe_concat_meta(self, merged_path: Path) -> Dict[str, Any]:
+        result = subprocess.run(
+            [
+                self.ffprobe,
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+                str(merged_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=True,
+        )
+        data = json.loads(result.stdout)
+        codec_types = {stream.get("codec_type") for stream in data.get("streams", [])}
+        return {
+            "duration": float(data.get("format", {}).get("duration") or 0),
+            "video": "video" in codec_types,
+            "audio": "audio" in codec_types,
+        }
+
+    def count_decoded_frames(self, merged_path: Path, stream: str, start: int) -> int:
+        try:
+            result = subprocess.run(
+                [
+                    self.ffprobe,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    stream,
+                    "-read_intervals",
+                    f"{start}%+{self.CONCAT_SAMPLE_SECONDS}",
+                    "-show_entries",
+                    "frame=pts",
+                    "-of",
+                    "csv=p=0",
+                    str(merged_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except Exception as error:
+            logger.warning(f"[TranscodeQueue] 合并结果抽检失败：{merged_path}\n{error}")
+            return 0
+        if result.returncode != 0:
+            return 0
+        return sum(bool(line.strip()) for line in result.stdout.splitlines())
+
+    @staticmethod
+    def canonical_frame_rate(value: Any) -> str:
+        """把 30/1 与 30.000 之类的等价帧率写法归一，用于一致性比较。"""
+        text = str(value or "")
+        if not text:
+            return ""
+        numerator, separator, denominator = text.partition("/")
+        try:
+            rate = float(numerator) / float(denominator or 1)
+        except (TypeError, ValueError, ZeroDivisionError):
+            return text
+        if rate <= 0:
+            return text
+        return f"{rate:.3f}"
+
+    def video_signature(self, video: Any) -> Tuple[Any, ...]:
+        values: List[Any] = list(video or ())
+        values += [None] * (5 - len(values))
+        codec, width, height, frame_rate, pix_fmt = values[:5]
+        return (
+            codec,
+            self.safe_int(width),
+            self.safe_int(height),
+            self.canonical_frame_rate(frame_rate),
+            pix_fmt or "",
+        )
+
+    def audio_signature(self, audio: Any) -> Tuple[Any, ...]:
+        values: List[Any] = list(audio or ())
+        values += [None] * (3 - len(values))
+        codec, sample_rate, channels = values[:3]
+        return (
+            codec,
+            str(sample_rate) if sample_rate else "",
+            self.safe_int(channels),
+        )
+
+    def stream_params_match(
+        self, left: Optional[Dict[str, Any]], right: Optional[Dict[str, Any]]
+    ) -> bool:
+        left = left or {}
+        right = right or {}
+        return (
+            self.video_signature(left.get("video"))
+            == self.video_signature(right.get("video"))
+            and self.audio_signature(left.get("audio"))
+            == self.audio_signature(right.get("audio"))
+        )
+
+    def compatible_groups(self, parts, metadata):
+        groups = []
+        previous = None
+        for part in parts:
+            meta = metadata.get(part, {})
+            duration = meta.get("duration", 0)
+            video = self.video_signature(meta.get("video"))
+            compatible = (
+                meta.get("has_video") and all(video) and video[3] != "0/0"
+                and (not meta.get("has_audio") or all(self.audio_signature(meta.get("audio"))))
+                and duration > 0 and part.stat().st_size * 8 / duration >= 200_000
+            )
+            if not (compatible and previous and self.stream_params_match(previous, meta)):
+                groups.append([])
+            groups[-1].append(part)
+            previous = meta if compatible else None
+        return groups
+
+    def copy_group(self, group, metadata, output):
+        if len(group) == 1:
+            self.run_ffmpeg_checked([
+                self.ffmpeg, "-nostdin", "-y", "-fflags", "+genpts", "-i", str(group[0]),
+                "-map", "0:v:0?", "-map", "0:a?", "-c", "copy", str(output),
+            ])
+        else:
+            normalized = [self.normalize_concat_part(p, metadata[p]) for p in group]
+            concat_list = output.parent / "concat.txt"
+            with concat_list.open("w", encoding="utf-8") as f:
+                for part in normalized:
+                    escaped = str(part.resolve()).replace("'", r"'\''")
+                    f.write(f"file '{escaped}'\n")
+            self.run_ffmpeg_checked(self.build_concat_cmd(concat_list, output, output.suffix[1:]))
+        if not self.validate_concat_output(output, [metadata[p] for p in group]):
+            raise ValueError(f"输出校验失败：{output}")
+
+    @staticmethod
+    def clean_parts(parts):
+        for part in parts:
+            part.unlink(missing_ok=True)
+            part.with_name(f"{part.stem}.norm.mkv").unlink(missing_ok=True)
+        directory = parts[0].parent
+        (directory / "concat.txt").unlink(missing_ok=True)
+        if not any(directory.iterdir()):
+            directory.rmdir()
+
+    def normalize_concat_part(
+        self,
+        part: Path,
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> Path:
+        # 直播分片常携带绝对时间戳（编码器时钟，非从 0 开始）及重复 DTS，
+        # concat 会按各分片时长累加偏移，把总时长撑大数十倍。
+        # 先重封装把单个分片的时间轴归零，后续拼接即恢复正常。
+        # 输出固定用 matroska：FLV muxer 不支持 HEVC/AV1，写成 .flv 时
+        # HEVC 分片必然归一化失败，退化成带绝对时间戳的原片后拼出坏文件。
+        # ffmpeg-python 无法表达重复的 -map 参数，故此处直接组装命令行。
+        meta = meta or {}
+        norm_path = part.with_name(f"{part.stem}.norm.mkv")
+        base_cmd = [
+            self.ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-fflags",
+            "+genpts",
+            "-i",
+            str(part),
+            "-map",
+            "0:v:0",
+        ]
+        if meta.get("has_audio") is False:
+            base_cmd.append("-an")
+        elif meta.get("has_audio") is True:
+            base_cmd += ["-map", "0:a:0"]
+        else:
+            base_cmd += ["-map", "0:a?"]
+        base_cmd += ["-map_metadata", "-1", "-f", "matroska"]
+        # 分片元数据里常有斗鱼写入的 GBK 标题，ffmpeg 会原样打印到 stderr；
+        # 严格按 UTF-8 解码会抛 UnicodeDecodeError，导致归一化从未真正执行、
+        # 分片带着绝对时间戳进入 concat，最终把时长撑成数天。
+        self.run_ffmpeg_checked(base_cmd + ["-c", "copy", str(norm_path)])
+        return norm_path
+
+    def run_ffmpeg_checked(self, cmd: List[str]) -> None:
+        """执行 ffmpeg，失败时把 capture_output 吞掉的 stderr 记进日志。"""
+        try:
+            subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+            )
+        except subprocess.CalledProcessError as error:
+            logger.error(
+                f"{self.flag}ffmpeg 执行失败（退出码 {error.returncode}）："
+                f"{' '.join(cmd)}\n{(error.stderr or '').strip()}"
+            )
+            raise
+
+    def build_concat_cmd(
+        self,
+        concat_list: Path,
+        output_path: Path,
+        target_format: Optional[str],
+    ) -> List[str]:
+        # 直播分片时间轴在拼接点处不连续（混入不同清晰度分片、断流截断时更严重），
+        # +genpts 重建单调时间轴，避免合并后时长错乱、抽检点越界；
+        # -map 0:v:0 -map 0:a? 按类型显式映射，避免分片流序号不一致时错位。
+        # ffmpeg-python 无法表达重复的 -map 参数，故此处直接组装命令行。
+        cmd = [
+            self.ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-fflags",
+            "+genpts",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a?",
+            "-map_metadata",
+            "-1",
+            "-c",
+            "copy",
+        ]
+        if target_format and target_format.lower() in {"mp4", "m4v", "mov"}:
+            cmd += ["-movflags", "faststart"]
+        cmd.append(str(output_path))
+        return cmd
+
+
+class TranscodeQueue(RecordingMedia):
     DEFAULT_BITRATE_PERCENT = 65
     DEFAULT_TARGET_KBPS = 6000
     DEFAULT_AUDIO_KBPS = 320
+    # QSV 硬解探测超时（秒）：生成 1s 测试片 + h264_qsv 解码 + hevc_qsv 编码
+    QSV_DECODE_PROBE_TIMEOUT = 30
+    # 低于此值的探测结果视为容器时长损坏造成的荒谬值，不能直接拿去当目标码率
+    MIN_SOURCE_KBPS = 100
     # 系统 ffmpeg 的 QSV 编码会话在部分环境不可用，优先使用 jellyfin-ffmpeg 自带的 ffmpeg/ffprobe
     JELLYFIN_FFMPEG = "/usr/lib/jellyfin-ffmpeg/ffmpeg"
     JELLYFIN_FFPROBE = "/usr/lib/jellyfin-ffmpeg/ffprobe"
@@ -189,6 +590,8 @@ class TranscodeQueue:
         self.worker_lock = threading.Lock()
         self.current_process: Optional[subprocess.Popen] = None
         self.stop_event = threading.Event()
+        self._qsv_decode_available: Optional[bool] = None
+        self._qsv_decode_lock = threading.Lock()
 
     @staticmethod
     def resolve_binary(preferred: str, fallback: str) -> str:
@@ -198,8 +601,12 @@ class TranscodeQueue:
         return fallback
 
     @classmethod
-    def get(cls, config: Optional[dict]) -> Optional["TranscodeQueue"]:
-        if not config or not config.get("transcode_enabled"):
+    def get(
+        cls, config: Optional[dict], create_if_disabled: bool = False
+    ) -> Optional["TranscodeQueue"]:
+        if not config:
+            return None
+        if not config.get("transcode_enabled") and not create_if_disabled:
             return None
         # 队列固定挂载在全局 tempfolder 下，忽略 per-user tempfolder，保证全局单队列单 worker
         base = config.get("tempfolder") or config.get("output") or "output"
@@ -212,7 +619,7 @@ class TranscodeQueue:
 
     @classmethod
     def shutdown_all(cls) -> None:
-        for instance in cls._registry.values():
+        for instance in list(cls._registry.values()):
             instance.shutdown()
 
     def recover(self) -> None:
@@ -230,7 +637,14 @@ class TranscodeQueue:
                 continue
             if job.status == "running":
                 job.status = "pending"
-                job.part_path.unlink(missing_ok=True)
+                if job.job_type == "single":
+                    job.part_path.unlink(missing_ok=True)
+                elif job.job_type == "parts":
+                    if job.trans_dir and Path(job.trans_dir).exists():
+                        for tmp_file in Path(job.trans_dir).glob("*.tmp"):
+                            tmp_file.unlink(missing_ok=True)
+                        for merged_file in Path(job.trans_dir).glob("merged.*.mkv"):
+                            merged_file.unlink(missing_ok=True)
                 job.save()
                 logger.warning(
                     f"[TranscodeQueue] 检测到中断的转码任务，已重置为待处理：{job.source_name}"
@@ -245,7 +659,7 @@ class TranscodeQueue:
         final_name: str,
         title: str,
         recorded_at: datetime,
-    ) -> None:
+    ) -> TranscodeJob:
         self.root.mkdir(parents=True, exist_ok=True)
         job_dir = self.root / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
         job_dir.mkdir(exist_ok=False)
@@ -254,6 +668,7 @@ class TranscodeQueue:
             shutil.move(str(source_path), str(target_source))
         job = TranscodeJob(
             job_dir=job_dir,
+            job_type="single",
             status="pending",
             source_name=final_name,
             title=title,
@@ -272,6 +687,99 @@ class TranscodeQueue:
         logger.info(
             f"{recorder.flag}录制文件已加入转码队列：{final_name} -> {job.output_path}"
         )
+        return job
+
+    def create_parts_job(
+        self,
+        recorder: "LiveRecoder",
+        session: "RecordingSession",
+        valid_parts: List[Path],
+        split_only: bool = False,
+    ) -> TranscodeJob:
+        self.root.mkdir(parents=True, exist_ok=True)
+        job_dir = self.root / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
+        job_dir.mkdir(exist_ok=False)
+        stem = Path(session.filename).stem
+        trans_dir = recorder.temp_dir / f"{stem}.trans"
+        job = TranscodeJob(
+            job_dir=job_dir,
+            job_type="parts",
+            encode_parts=bool(self.config.get("transcode_enabled")),
+            split_only=split_only,
+            status="pending",
+            source_name=session.filename,
+            title=session.title,
+            recorded_at=session.recorded_at.isoformat(),
+            output_path=str(recorder.output_dir / f"{stem}.mkv"),
+            delete_source=bool(self.config.get("transcode_delete_source", False)),
+            nfo_mode=recorder.nfo_mode,
+            platform=recorder.platform,
+            recorder_name=recorder.name,
+            flag=recorder.flag,
+            created_at=datetime.now().isoformat(),
+            parts_paths=[str(p) for p in valid_parts],
+            parts_dir=str(session.parts_dir),
+            trans_dir=str(trans_dir),
+        )
+        job.save()
+        return job
+
+    def enqueue_parts(
+        self,
+        recorder: "LiveRecoder",
+        session: "RecordingSession",
+        valid_parts: List[Path],
+        split_only: bool = False,
+    ) -> TranscodeJob:
+        job = self.create_parts_job(recorder, session, valid_parts, split_only)
+        self.enqueue_path(job.job_dir)
+        logger.info(
+            f"{recorder.flag}录制分段已加入分段转码队列：{session.filename} -> {job.output_path}"
+        )
+        return job
+
+    def create_virtual_parts_job(
+        self,
+        recorder: "LiveRecoder",
+        trans_dir: Path,
+        stem: str,
+    ) -> TranscodeJob:
+        self.root.mkdir(parents=True, exist_ok=True)
+        job_dir = self.root / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
+        job_dir.mkdir(exist_ok=False)
+        job = TranscodeJob(
+            job_dir=job_dir,
+            job_type="parts",
+            status="pending",
+            source_name=f"{stem}.mkv",
+            title=stem,
+            recorded_at=datetime.fromtimestamp(trans_dir.stat().st_mtime).isoformat(),
+            output_path=str(recorder.output_dir / f"{stem}.mkv"),
+            delete_source=False,
+            nfo_mode=recorder.nfo_mode,
+            platform=recorder.platform,
+            recorder_name=recorder.name,
+            flag=recorder.flag,
+            created_at=datetime.now().isoformat(),
+            parts_paths=[],
+            parts_dir="",
+            trans_dir=str(trans_dir),
+        )
+        job.save()
+        return job
+
+    def enqueue_virtual_parts(
+        self,
+        recorder: "LiveRecoder",
+        trans_dir: Path,
+        stem: str,
+    ) -> TranscodeJob:
+        job = self.create_virtual_parts_job(recorder, trans_dir, stem)
+        self.enqueue_path(job.job_dir)
+        logger.info(
+            f"{recorder.flag}发现孤立转码目录，已加入队列直接合并：{trans_dir} -> {job.output_path}"
+        )
+        return job
 
     def enqueue_path(self, job_dir: Path) -> None:
         self.start_worker()
@@ -304,6 +812,9 @@ class TranscodeQueue:
                 job_dir = self.job_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
+            if not job_dir.exists() or not (job_dir / "job.json").exists():
+                self.job_queue.task_done()
+                continue
             try:
                 self.process_with_lock(job_dir)
             except Exception as error:
@@ -333,6 +844,9 @@ class TranscodeQueue:
         job = TranscodeJob.load(job_dir)
         if job.status != "pending" or self.stop_event.is_set():
             return
+        if job.job_type == "parts":
+            self.process_parts_job(job)
+            return
         if not job.source_path.exists():
             job.status = "failed"
             job.error = "source.mp4 不存在"
@@ -349,15 +863,35 @@ class TranscodeQueue:
             source_kbps = self.probe_source_kbps(job.source_path)
             target_kbps = max(1, source_kbps * self.bitrate_percent // 100)
             audio_kbps = self.probe_audio_kbps(job.source_path)
+            use_hw_decode = self.is_qsv_decode_available()
             cmd = self.build_ffmpeg_cmd(
-                job.source_path, job.part_path, target_kbps, audio_kbps
+                job.source_path,
+                job.part_path,
+                target_kbps,
+                audio_kbps,
+                hw_decode=use_hw_decode,
             )
             returncode = self.run_ffmpeg(cmd, job.log_path)
+            if returncode != 0 and use_hw_decode:
+                logger.warning(
+                    f"{job.flag or '[TranscodeQueue]'}GPU 解码转码失败"
+                    f"（退出码：{returncode}），回退软解重试：{job.source_name}"
+                )
+                job.part_path.unlink(missing_ok=True)
+                cmd = self.build_ffmpeg_cmd(
+                    job.source_path, job.part_path, target_kbps, audio_kbps,
+                    hw_decode=False,
+                )
+                returncode = self.run_ffmpeg(cmd, job.log_path, append=True)
             if returncode != 0:
                 raise RuntimeError(f"ffmpeg 退出码：{returncode}")
             ok, detail = self.validate_output(job.part_path)
             if not ok:
                 raise RuntimeError(detail)
+            if job.delete_source and not self.validate_concat_output(
+                job.part_path, [self.probe_part_meta(job.source_path)]
+            ):
+                raise RuntimeError("转码结果无法确认完整性，保留原文件")
             final_path = self.publish_output(job)
             try:
                 self.write_job_nfo(job, final_path)
@@ -365,10 +899,7 @@ class TranscodeQueue:
                 logger.warning(
                     f"[TranscodeQueue] NFO 生成失败（不影响转码结果）：{error}"
                 )
-            if job.delete_source:
-                job.source_path.unlink(missing_ok=True)
-            job.status = "completed"
-            job.save()
+            self.cleanup_completed_job(job)
             logger.info(f"{job.flag or '[TranscodeQueue]'}转码完成：{final_path}")
         except Exception as error:
             if self.stop_event.is_set():
@@ -391,15 +922,19 @@ class TranscodeQueue:
         part_path: Path,
         target_kbps: int,
         audio_kbps: int,
+        hw_decode: bool = True,
     ) -> List[str]:
         cmd = [self.ffmpeg, "-y", "-hide_banner", "-nostdin", "-nostats"]
         if self.qsv_device:
             cmd.extend(["-qsv_device", self.qsv_device])
+        # 硬解优先：h264_qsv（无 -hwaccel，输出内存帧）可省 CPU 且能容忍
+        # 中途分辨率变化；显存帧模式（-hwaccel qsv）会因无法重建滤镜链失败，
+        # 此处刻意不用。失败时由 process_job 回退软解。
+        decoder = "h264_qsv" if hw_decode else "h264"
         cmd.extend(
             [
-                # 软件解码：QSV 硬解输出的显存帧无法在录制中途分辨率变化时重建滤镜链
                 "-c:v",
-                "h264",
+                decoder,
                 "-i",
                 str(source_path),
                 "-map",
@@ -428,8 +963,149 @@ class TranscodeQueue:
         )
         return cmd
 
-    def run_ffmpeg(self, cmd: List[str], log_path: Path) -> int:
-        with log_path.open("wb") as log_file:
+    def build_standalone_hevc_cmd(
+        self,
+        source_path: Path,
+        output_path: Path,
+        target_kbps: int,
+        audio_kbps: int,
+        video_codec: str = "",
+        has_audio: bool = True,
+        hw_decode: bool = True,
+        encoder: str = "hevc_qsv",
+    ) -> List[str]:
+        """构造独立分段 HEVC 转码命令。
+
+        沿用转码队列的 HEVC 目标参数与硬解优先策略，但解码器按源编码选择，
+        不假设输入一定是 H.264；同时把每段视频/音频时间轴重置到 0，
+        避免独立文件继承直播流的绝对时间戳而显示成数小时。
+        """
+        cmd = [self.ffmpeg, "-y", "-hide_banner", "-nostdin", "-nostats"]
+        if self.qsv_device and (hw_decode or encoder == "hevc_qsv"):
+            cmd.extend(["-qsv_device", self.qsv_device])
+        cmd.extend(["-fflags", "+genpts"])
+        if hw_decode and video_codec in {"h264", "hevc"}:
+            # 与 build_ffmpeg_cmd 一样不用 -hwaccel qsv：内存帧模式在
+            # 中途分辨率变化时无法重建滤镜链，硬解失败由调用方回退软解。
+            cmd.extend(["-c:v", f"{video_codec}_qsv"])
+        cmd.extend(
+            [
+                "-i",
+                str(source_path),
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a?",
+                "-map_metadata",
+                "-1",
+                "-vf",
+                "setpts=PTS-STARTPTS",
+            ]
+        )
+        if has_audio:
+            cmd.extend(
+                [
+                    "-af",
+                    "asetpts=PTS-STARTPTS",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    f"{audio_kbps}k",
+                ]
+            )
+        else:
+            cmd.append("-an")
+        cmd.extend(["-c:v", encoder])
+        if encoder == "hevc_qsv":
+            cmd.extend(["-low_power", "1"])
+        cmd.extend(
+            [
+                "-pix_fmt",
+                "yuv420p",
+                "-preset",
+                "medium",
+                "-profile:v",
+                "main",
+                "-b:v",
+                f"{target_kbps}k",
+                "-avoid_negative_ts",
+                "make_zero",
+                "-f",
+                "matroska",
+                str(output_path),
+            ]
+        )
+        return cmd
+
+    def is_qsv_decode_available(self) -> bool:
+        with self._qsv_decode_lock:
+            if self._qsv_decode_available is None:
+                self._qsv_decode_available = self._probe_qsv_decode()
+            return self._qsv_decode_available
+
+    def _probe_qsv_decode(self) -> bool:
+        try:
+            with tempfile.TemporaryDirectory(prefix="qsv_decode_probe_") as tmp:
+                probe_src = Path(tmp) / "probe_h264.mp4"
+                gen_cmd = [
+                    self.ffmpeg,
+                    "-y",
+                    "-hide_banner",
+                    "-nostdin",
+                    "-nostats",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=size=320x240:rate=30:duration=1",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:v",
+                    "libx264",
+                    str(probe_src),
+                ]
+                subprocess.run(
+                    gen_cmd,
+                    capture_output=True,
+                    timeout=self.QSV_DECODE_PROBE_TIMEOUT,
+                    check=True,
+                )
+                test_cmd = [self.ffmpeg, "-y", "-hide_banner", "-nostdin", "-nostats"]
+                if self.qsv_device:
+                    test_cmd.extend(["-qsv_device", self.qsv_device])
+                test_cmd.extend(
+                    [
+                        "-c:v",
+                        "h264_qsv",
+                        "-i",
+                        str(probe_src),
+                        "-map",
+                        "0:v:0",
+                        "-c:v",
+                        "hevc_qsv",
+                        "-low_power",
+                        "1",
+                        "-f",
+                        "null",
+                        "-",
+                    ]
+                )
+                subprocess.run(
+                    test_cmd,
+                    capture_output=True,
+                    timeout=self.QSV_DECODE_PROBE_TIMEOUT,
+                    check=True,
+                )
+            logger.info("[TranscodeQueue] QSV 硬解探测通过，优先使用 GPU 解码")
+            return True
+        except Exception as error:
+            logger.warning(f"[TranscodeQueue] QSV 硬解不可用，回退软解：{error}")
+            return False
+
+    def run_ffmpeg(self, cmd: List[str], log_path: Path, append: bool = False) -> int:
+        mode = "ab" if append else "wb"
+        with log_path.open(mode) as log_file:
+            if append:
+                log_file.write(b"\n--- fallback to software decode ---\n")
             process = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT)
             self.current_process = process
             try:
@@ -438,6 +1114,7 @@ class TranscodeQueue:
                 self.current_process = None
 
     def probe_source_kbps(self, source_path: Path) -> int:
+        video = {}
         try:
             result = subprocess.run(
                 [
@@ -466,14 +1143,46 @@ class TranscodeQueue:
             )
             bitrate = video.get("bit_rate") or data.get("format", {}).get("bit_rate")
             kbps = int(int(bitrate) / 1000)
-            if kbps > 0:
+            if kbps >= self.MIN_SOURCE_KBPS:
                 return kbps
         except Exception as error:
             logger.warning(f"[TranscodeQueue] ffprobe 读取源视频码率失败：{error}")
+        # 拼接点把容器时长撑大时，ffprobe 按 体积/时长 算出的码率会低到荒谬值，
+        # 改用 帧数/帧率 反推时长再估码率（含音轨，略偏高）
+        estimated = self.estimate_kbps_by_frames(source_path, video)
+        if estimated >= self.MIN_SOURCE_KBPS:
+            logger.warning(
+                f"[TranscodeQueue] 源视频码率探测异常，按帧数估算为 {estimated}k"
+            )
+            return estimated
         logger.warning(
             f"[TranscodeQueue] 未获取到源视频码率，使用默认目标码率 {self.DEFAULT_TARGET_KBPS}k"
         )
         return self.DEFAULT_TARGET_KBPS
+
+    def estimate_kbps_by_frames(self, source_path: Path, video: dict) -> int:
+        try:
+            nb_frames = int(video.get("nb_frames") or 0)
+            fps = self.parse_frame_rate(video)
+            if nb_frames <= 0 or fps <= 0:
+                return 0
+            duration = nb_frames / fps
+            return int(source_path.stat().st_size * 8 / duration / 1000)
+        except (OSError, TypeError, ValueError, ZeroDivisionError) as error:
+            logger.warning(f"[TranscodeQueue] 按帧数估算源视频码率失败：{error}")
+            return 0
+
+    @staticmethod
+    def parse_frame_rate(video: dict) -> float:
+        for key in ("r_frame_rate", "avg_frame_rate"):
+            numerator, _, denominator = str(video.get(key) or "").partition("/")
+            try:
+                fps = int(numerator) / int(denominator or 1)
+            except (TypeError, ValueError):
+                continue
+            if fps > 0:
+                return fps
+        return 0.0
 
     def probe_audio_kbps(self, source_path: Path) -> int:
         try:
@@ -559,6 +1268,30 @@ class TranscodeQueue:
             shutil.move(str(job.part_path), str(final_path))
         return final_path
 
+    def cleanup_completed_job(self, job: TranscodeJob) -> None:
+        """转码成功后清理任务临时目录：源文件按入队快照处理，再整体删除目录。"""
+        if job.job_type == "single" and job.source_path.exists():
+            if job.delete_source:
+                job.source_path.unlink(missing_ok=True)
+            else:
+                self.keep_source_backup(job)
+        try:
+            shutil.rmtree(job.job_dir)
+        except OSError as error:
+            logger.warning(
+                f"[TranscodeQueue] 转码成功但清理临时目录失败：{job.job_dir}\n{error}"
+            )
+
+    def keep_source_backup(self, job: TranscodeJob) -> None:
+        """delete_source=False 时把源文件移到最终视频旁保留备份（同名 .mp4）。"""
+        backup = Path(job.output_path).with_suffix(".mp4")
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.replace(job.source_path, backup)
+        except OSError:
+            # 队列目录与输出目录跨文件系统时 rename 不可用，回退为移动
+            shutil.move(str(job.source_path), str(backup))
+
     def write_job_nfo(self, job: TranscodeJob, video_path: Path) -> None:
         write_video_nfo(
             video_path,
@@ -570,10 +1303,191 @@ class TranscodeQueue:
             flag=job.flag or "[TranscodeQueue]",
         )
 
+    def transcode_part_to_standalone_hevc(
+        self,
+        source_path: Path,
+        output_path: Path,
+        log_path: Path,
+        meta: Optional[Dict[str, Any]] = None,
+        flag: str = "",
+    ) -> None:
+        """把单个原始分段转成 HEVC/AAC/MKV，失败时按硬解→软解→软件编码回退。"""
+        meta = meta or self.probe_part_meta(source_path)
+        video = meta.get("video") or ()
+        video_codec = str(video[0]) if video and video[0] else ""
+        target_kbps, audio_kbps = self.standalone_bitrates(source_path, meta)
+        attempts: List[Tuple[bool, str]] = []
+        if video_codec in {"h264", "hevc"}:
+            attempts.append((True, "hevc_qsv"))
+            attempts.append((False, "hevc_qsv"))
+        else:
+            attempts.append((False, "hevc_qsv"))
+        attempts.append((False, "libx265"))
 
-class LiveRecoder:
+        last_error: Optional[Exception] = None
+        tried = set()
+        for hw_decode, encoder in attempts:
+            if (hw_decode, encoder) in tried:
+                continue
+            tried.add((hw_decode, encoder))
+            output_path.unlink(missing_ok=True)
+            cmd = self.build_standalone_hevc_cmd(
+                source_path,
+                output_path,
+                target_kbps,
+                audio_kbps,
+                video_codec=video_codec,
+                has_audio=bool(meta.get("has_audio")),
+                hw_decode=hw_decode,
+                encoder=encoder,
+            )
+            returncode = self.run_ffmpeg(cmd, log_path, append=True)
+            if returncode == 0:
+                ok, detail = self.validate_output(output_path)
+                if ok:
+                    return
+                last_error = RuntimeError(detail)
+            else:
+                last_error = RuntimeError(f"ffmpeg 退出码：{returncode}")
+            logger.warning(
+                f"{flag}独立分段转码失败（编码={encoder}，"
+                f"硬解={hw_decode}），尝试下一路径：{source_path.name}\n{last_error}"
+            )
+        output_path.unlink(missing_ok=True)
+        raise RuntimeError(f"所有 HEVC 转码路径均失败：{last_error}")
+
+    def standalone_bitrates(
+        self,
+        source_path: Path,
+        meta: Dict[str, Any],
+    ) -> Tuple[int, int]:
+        audio_kbps = self.safe_int(meta.get("audio_bit_rate")) // 1000
+        if audio_kbps <= 0:
+            audio_kbps = self.DEFAULT_AUDIO_KBPS
+        source_kbps = self.measure_part_video_kbps(source_path, meta, audio_kbps)
+        if source_kbps >= self.MIN_SOURCE_KBPS:
+            target_kbps = max(1, source_kbps * self.bitrate_percent // 100)
+        else:
+            target_kbps = self.DEFAULT_TARGET_KBPS
+        return target_kbps, audio_kbps
+
+    def measure_part_video_kbps(
+        self,
+        source_path: Path,
+        meta: Dict[str, Any],
+        audio_kbps: int,
+    ) -> int:
+        declared_kbps = self.safe_int(meta.get("video_bit_rate")) // 1000
+        measured_kbps = 0
+        duration = float(meta.get("duration") or 0)
+        if duration > 0:
+            try:
+                total_kbps = source_path.stat().st_size * 8 / duration / 1000
+                measured_kbps = max(0, int(total_kbps) - audio_kbps)
+            except OSError as error:
+                logger.warning(
+                    f"[TranscodeQueue] 分片体积读取失败，改用声明码率：{source_path}\n{error}"
+                )
+        candidates = [
+            kbps
+            for kbps in (declared_kbps, measured_kbps)
+            if kbps >= self.MIN_SOURCE_KBPS
+        ]
+        if not candidates:
+            return 0
+        return min(candidates)
+
+    def process_parts_job(self, job: TranscodeJob) -> None:
+        if job.status != "pending" or self.stop_event.is_set():
+            return
+        job.status = "running"
+        job.save()
+        virtual = not job.parts_paths
+        if virtual and not job.trans_dir:
+            job.error = "缺少分片路径"
+            job.status = "failed"
+            job.save()
+            return
+        parts = (sorted(Path(job.trans_dir).glob("part-*.mkv")) if virtual
+                 else list(map(Path, job.parts_paths)))
+        # 缺失的分段也是边界，不能将它两侧的内容跨段合并。
+        metadata = {p: self.probe_part_meta(p) if p.is_file() else {} for p in parts}
+        groups = [[p] for p in parts] if virtual or job.split_only else self.compatible_groups(parts, metadata)
+        errors = [] if groups else ["没有找到源分片"]
+        index = 0
+        while groups:
+            if self.stop_event.is_set():
+                return
+            group = groups.pop(0)
+            index += 1
+            try:
+                self.publish_group(job, group, metadata, index, virtual)
+            except Exception as error:
+                if self.stop_event.is_set():
+                    return
+                if len(group) > 1:
+                    logger.warning(f"{job.flag}合并失败，拆分处理：{error}")
+                    groups[:0] = [[p] for p in group]
+                    index -= 1
+                    continue
+                errors.append(f"{group[0].name}: {error}")
+                logger.error(f"{job.flag}原片已保留：{errors[-1]}")
+        job.error = "; ".join(errors)
+        job.status = "failed" if errors else "completed"
+        job.save()
+        if not errors:
+            self.cleanup_completed_job(job)
+
+    def publish_group(self, job, group, metadata, index, virtual):
+        first = group[0]
+        meta = metadata[first]
+        if not (meta.get("has_video") or meta.get("has_audio")) or meta.get("duration", 0) <= 0:
+            raise ValueError("分片信息不完整")
+        encode = not virtual and job.encode_parts and meta.get("has_video")
+        suffix = ".mkv" if virtual or encode else Path(job.source_name).suffix
+        if not meta.get("has_video"):
+            suffix = ".mka"
+        output = Path(job.output_path)
+        final = output.with_name(f"{output.stem} - Part {index:02d}{suffix}")
+        final.parent.mkdir(parents=True, exist_ok=True)
+        if final.exists():
+            raise FileExistsError(final)
+        with tempfile.TemporaryDirectory(dir=job.job_dir) as tmp:
+            source = first
+            if len(group) > 1 or not (virtual or encode):
+                source = Path(tmp) / ("copy.mkv" if encode else "copy" + suffix)
+                self.copy_group(group, metadata, source)
+            result = source
+            if encode:
+                result = Path(tmp) / "encoded.mkv"
+                self.transcode_part_to_standalone_hevc(
+                    source, result, job.log_path, meta=meta if len(group) == 1 else None, flag=job.flag
+                )
+            if (encode or virtual) and not self.validate_concat_output(result, [metadata[p] for p in group]):
+                raise ValueError("独立输出校验失败")
+            if virtual:
+                shutil.copyfile(result, Path(tmp) / "recover.mkv")
+                result = Path(tmp) / "recover.mkv"
+            shutil.move(str(result), str(final))
+        try:
+            self.write_job_nfo(job, final)
+        except Exception as error:
+            logger.warning(f"{job.flag}NFO 生成失败：{error}")
+        if encode and not job.delete_source:
+            backup = first.parent.parent / "originals" / Path(job.output_path).stem
+            backup.mkdir(parents=True, exist_ok=True)
+            for p in group:
+                if (backup / p.name).exists():
+                    raise FileExistsError(backup / p.name)
+                shutil.move(str(p), str(backup / p.name))
+        self.clean_parts(group)
+
+
+class LiveRecoder(RecordingMedia):
     def __init__(self, config: dict, user: dict):
         self.config = config
+        self.ffmpeg = TranscodeQueue.resolve_binary(TranscodeQueue.JELLYFIN_FFMPEG, "ffmpeg")
+        self.ffprobe = TranscodeQueue.resolve_binary(TranscodeQueue.JELLYFIN_FFPROBE, "ffprobe")
         self.id = user["id"]
         self.platform = user["platform"]
         self.name = user.get("name", self.id)
@@ -812,7 +1726,47 @@ class LiveRecoder:
 
         marker = self.flag
         source_formats = ("flv", "ts", "mp4")
+
+        # 查找已被转码队列跟踪的任务目录，避免重复处理
+        tracked_parts_dirs = set()
+        tracked_trans_dirs = set()
+        queue = self.get_transcode_helper()
+        if queue and queue.root.exists():
+            for job_dir in queue.root.iterdir():
+                if job_dir.is_dir() and (job_dir / "job.json").exists():
+                    try:
+                        job = TranscodeJob.load(job_dir)
+                        if job.status in {"pending", "running", "failed"}:
+                            if job.parts_dir:
+                                tracked_parts_dirs.add(Path(job.parts_dir).resolve())
+                            if job.trans_dir:
+                                tracked_trans_dirs.add(Path(job.trans_dir).resolve())
+                    except Exception:
+                        pass
+
+        # 1. 扫描 *.trans 目录
+        for trans_dir in sorted(self.temp_dir.glob("*.trans")):
+            if not trans_dir.is_dir():
+                continue
+            stem = trans_dir.name[: -len(".trans")]
+            if marker not in stem:
+                continue
+            if trans_dir.resolve() in tracked_trans_dirs:
+                continue
+
+            parts_dir = trans_dir.with_suffix(".parts")
+            if not parts_dir.exists():
+                # 旧版独立分片逐片校验发布，不再重新拼接。
+                mkv_parts = sorted(trans_dir.glob("part-*.mkv"))
+                if not mkv_parts:
+                    continue
+                queue.enqueue_virtual_parts(self, trans_dir, stem)
+                tracked_trans_dirs.add(trans_dir.resolve())
+
+        # 2. 扫描 *.parts 目录
         for parts_dir in sorted(self.temp_dir.glob("*.parts")):
+            if not parts_dir.is_dir():
+                continue
             failed_marker = parts_dir / ".recover_failed"
             if failed_marker.exists():
                 logger.warning(f"{self.flag}跳过已标记恢复失败的片段目录：{parts_dir}")
@@ -820,6 +1774,8 @@ class LiveRecoder:
 
             stem = parts_dir.name[: -len(".parts")]
             if marker not in stem:
+                continue
+            if parts_dir.resolve() in tracked_parts_dirs:
                 continue
             if any(
                 session.parts_dir == parts_dir
@@ -905,44 +1861,19 @@ class LiveRecoder:
         transcode_queue.enqueue(self, source_path, final_name, title, recorded_at)
         return None
 
-    def concat_recording_parts(self, session: RecordingSession) -> Optional[Path]:
-        valid_parts = []
-        for part in session.parts:
-            if not part.exists():
-                continue
-            if self.delete_incomplete_recording(part):
-                continue
-            valid_parts.append(part)
+    def get_transcode_helper(self) -> TranscodeQueue:
+        """分段转码兜底不依赖 transcode_enabled，禁用转码时也使用统一队列。"""
+        return TranscodeQueue.get(self.config, create_if_disabled=True) or TranscodeQueue(
+            self.temp_dir / ".transcode_queue", self.config
+        )
 
-        if not valid_parts:
-            return None
-        if len(valid_parts) == 1 and session.target_format == session.source_format:
-            return valid_parts[0]
-
-        concat_list = session.parts_dir / "concat.txt"
-        with concat_list.open("w", encoding="utf-8") as f:
-            for part in valid_parts:
-                escaped_path = str(part.resolve()).replace("'", r"'\''")
-                f.write(f"file '{escaped_path}'\n")
-
-        output_path = session.parts_dir / session.filename
-        if output_path.exists():
-            output_path.unlink()
-        logger.info(f"{self.flag}开始合并录制片段：{session.filename}")
-        try:
-            (
-                ffmpeg.input(str(concat_list), format="concat", safe=0)
-                .output(
-                    str(output_path),
-                    **self.get_ffmpeg_output_kwargs(session.target_format),
-                )
-                .global_args("-hide_banner")
-                .run()
-            )
-        except Exception:
-            output_path.unlink(missing_ok=True)
-            raise
-        return output_path
+    def quarantine_recording(self, recorded_path: Path) -> Path:
+        damaged_dir = self.temp_dir / "damaged"
+        damaged_dir.mkdir(parents=True, exist_ok=True)
+        target_path = damaged_dir / recorded_path.name
+        shutil.move(str(recorded_path), str(target_path))
+        logger.error(f"{self.flag}合并结果损坏，不入转码队列，已移入：{target_path}")
+        return target_path
 
     def get_ffmpeg_output_kwargs(self, format: Optional[str]) -> Dict[str, str]:
         kwargs = {"codec": "copy", "map_metadata": "-1"}
@@ -958,23 +1889,27 @@ class LiveRecoder:
         if url in recording:
             return
 
-        try:
-            recorded_path = self.concat_recording_parts(session)
-            if not recorded_path:
-                recording_sessions.pop(key, None)
-                shutil.rmtree(session.parts_dir, ignore_errors=True)
-                logger.warning(f"{self.flag}没有可保留的录制片段：{session.filename}")
-                return
-            self.finalize_session_output(session, recorded_path)
-        except Exception as error:
-            logger.exception(
-                f"{self.flag}录制片段合并失败，已保留片段：{session.filename}\n{error}"
-            )
+        parts = [p for p in session.parts if p.is_file() and not self.delete_incomplete_recording(p)]
+        if not parts:
+            recording_sessions.pop(key, None)
             return
-
+        metadata = {p: self.probe_part_meta(p) for p in parts}
+        split = len(self.compatible_groups(parts, metadata)) > 1
+        if not split and metadata[parts[0]].get("has_video") and metadata[parts[0]].get("duration", 0) > 0:
+            output = session.parts_dir / session.filename
+            try:
+                self.copy_group(parts, metadata, output)
+            except Exception as error:
+                logger.warning(f"{self.flag}合并或验证失败，保留分片逐个处理：{error}")
+                if output.exists():
+                    self.quarantine_recording(output)
+            else:
+                self.finalize_session_output(session, output)
+                recording_sessions.pop(key, None)
+                self.clean_parts(parts)
+                return
+        self.get_transcode_helper().enqueue_parts(self, session, parts, split_only=not split)
         recording_sessions.pop(key, None)
-        shutil.rmtree(session.parts_dir, ignore_errors=True)
-        logger.info(f"{self.flag}录制片段已合并并清理：{session.filename}")
 
     def finalize_recording(self, recorded_path: Path) -> Path:
         output_path = self.get_output_path(recorded_path.name)
@@ -986,16 +1921,10 @@ class LiveRecoder:
         return output_path
 
     def delete_incomplete_recording(self, recorded_path: Path) -> bool:
-        max_size = 10 * 1024 * 1024
-        file_size = recorded_path.stat().st_size
-        if file_size > max_size:
+        if recorded_path.stat().st_size:
             return False
-
         recorded_path.unlink()
-        logger.warning(
-            f"{self.flag}录制文件体积仅{file_size / 1024 / 1024:.2f}MB，"
-            f"判定为不完全片段并删除：{recorded_path}"
-        )
+        logger.warning(f"{self.flag}已删除空录制文件：{recorded_path}")
         return True
 
     def write_nfo(self, video_path: Path, title: str, recorded_at: datetime) -> None:
@@ -1155,7 +2084,9 @@ class LiveRecoder:
         ffmpeg.input(str(recorded_path)).output(
             str(new_recorded_path), **self.get_ffmpeg_output_kwargs(self.format)
         ).global_args("-hide_banner").run()
-        os.remove(recorded_path)
+        if not self.validate_concat_output(new_recorded_path, [self.probe_part_meta(recorded_path)]):
+            raise ValueError(f"封装结果未通过校验，保留原片：{recorded_path}")
+        recorded_path.unlink()
         return new_recorded_path
 
 
@@ -1225,6 +2156,10 @@ class DouyuTLSAdapter(TLSSecLevel1Adapter):
 
 
 class Douyu(LiveRecoder):
+    # getH5Play 清晰度 rate 取值：1流畅；2高清；3超清；4蓝光4M；0最高画质（原画）。
+    # 固定请求 0（原画/最高），与原实现保持一致。
+    RATE = 0
+
     def get_streamlink(self):
         session = super().get_streamlink()
         session.http.mount("https://", DouyuTLSAdapter())
@@ -1270,7 +2205,7 @@ class Douyu(LiveRecoder):
     async def get_live(self):
         did = uuid.uuid4().hex
         tt = str(int(time.time()))
-        params = {"cdn": "tct-h5", "did": did, "tt": tt, "rate": 0}
+        params = {"cdn": "tct-h5", "did": did, "tt": tt, "rate": self.RATE}
         js = await self.get_js()
         query = js.call("ub98484234", self.id, did, tt)
         params.update({k: v[0] for k, v in parse_qs(query).items()})
@@ -1284,7 +2219,18 @@ class Douyu(LiveRecoder):
         if response["data"] == "" and response["msg"] != "":
             logger.info(f"直播状态：{response['error']} {response['msg']}")
             return ""
-        return f"{response['data']['rtmp_url']}/{response['data']['rtmp_live']}"
+        data = response["data"] or {}
+        rtmp_url = data.get("rtmp_url")
+        rtmp_live = data.get("rtmp_live")
+        if not rtmp_url or not rtmp_live:
+            logger.warning(f"{self.flag}获取直播流失败")
+            return ""
+        live_url = f"{rtmp_url}/{rtmp_live}"
+        expire = re.search(r"expire=(\d+)", live_url)
+        logger.info(
+            f"{self.flag}获取到直播流：expire={expire.group(1) if expire else '未知'}"
+        )
+        return live_url
 
 
 class Huya(LiveRecoder):
@@ -1655,7 +2601,7 @@ async def run():
     with open("config.json", "r", encoding="utf-8") as f:
         config = json.load(f)
     try:
-        transcode_queue = TranscodeQueue.get(config)
+        transcode_queue = TranscodeQueue.get(config, create_if_disabled=True)
         if transcode_queue:
             transcode_queue.recover()
         tasks = []

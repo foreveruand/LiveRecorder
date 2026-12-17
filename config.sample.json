@@ -4,6 +4,12 @@
   "tempfolder": "temp",
   "format": "mp4",
   "nfo_mode": "tvshow",
+  "transcode_enabled": true,
+  "transcode_delete_source": false,
+  "transcode_qsv_device": "/dev/dri/renderD129",
+  "transcode_bitrate_percent": 65,
+  "stream_timeout": 60,
+  "stream_segment_timeout": 60,
   "user": [
     {
       "platform": "Huya",
@@ -13,6 +19,13 @@
       "tempfolder": "/mnt/nfs/WD/record_temp/轩子巨2猪",
       "output": "/mnt/nfs/WD/record/轩子巨2猪",
       "name": "轩子巨2猪"
+    },
+    {
+      "platform": "Douyin",
+      "id": "44273314528",
+      "interval": 37,
+      "disable_hours": "04:50-21:00",
+      "name": "多痣吖"
     },
     {
       "platform": "Douyu",

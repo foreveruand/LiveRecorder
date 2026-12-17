@@ -2,3 +2,4 @@ venv
 config.json
 *.bak
 logs
+__pycache__/
